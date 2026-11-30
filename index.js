@@ -88,30 +88,30 @@ const CATALOGO_BOOKS = {
 // 2. DOCUMENTAÇÃO ENXUTA COM AVISO DE RETORNO DA ADRIANA
 // ============================================================================
 const DOCS_RENDA_FORMAL = `✅ *Documentos (Renda Formal):*
-• RG e CPF
-• Certidão de nascimento ou casamento
-• Comprovante de residência
-• 3 últimos contracheques
-• CTPS digital
-• Extrato FGTS atual
-• Declaração de IR completa com recibo
-• E-mail
+- RG e CPF (imagem ou PDF)
+- Certidão de nascimento ou casamento (imagem ou PDF)
+- Comprovante de residência (imagem ou PDF)
+- 3 últimos contracheques (imagem ou PDF)
+- CTPS digital (imagem ou PDF)
+- Extrato FGTS atual (imagem ou PDF)
+- Declaração de IR completa com recibo (imagem ou PDF, se declarar)
+- E-mail (digite aqui no chat)
 
-Pode enviar aqui mesmo fotos ou PDFs. Assim que você enviar, a *Adriana* entrará em contato para dar andamento!`;
+Pode enviar por aqui mesmo. Assim que você concluir o envio de todos os itens, a *Adriana* entrará em contato para dar andamento!`;
 
 const DOCS_RENDA_INFORMAL = `✅ *Documentos (Renda Informal / Autônomo):*
-• RG e CPF
-• Certidão de nascimento ou casamento
-• Comprovante de residência
-• CTPS digital
-• Imposto de renda (se declarar)
-• E-mail
-• 12 últimos meses de extratos bancários em PDF (⚠️ não pode ser print)
+- RG e CPF (imagem ou PDF)
+- Certidão de nascimento ou casamento (imagem ou PDF)
+- Comprovante de residência (imagem ou PDF)
+- CTPS digital (imagem ou PDF)
+- Imposto de renda (imagem ou PDF, se declarar)
+- E-mail (digite aqui no chat)
+- 12 últimos meses de extratos bancários em *PDF* (⚠️ obrigatório ser arquivo PDF, não pode ser print/imagem)
 
-Pode enviar aqui mesmo fotos ou PDFs. Assim que você enviar, a *Adriana* entrará em contato para dar andamento!`;
+Pode enviar por aqui mesmo. Assim que você concluir o envio de todos os itens, a *Adriana* entrará em contato para dar andamento!`;
 
 // ============================================================================
-// 3. UTILITÁRIOS: HORÁRIO, GATILHO DE LEAD E BUFFER ANTI-DUPLICIDADE
+// 3. UTILITÁRIOS: HORÁRIO, GATILHO DE LEAD, EXTRAÇÃO DE E-MAIL E BUFFER
 // ============================================================================
 function obterSaudacaoHorario() {
   const agora = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
@@ -119,6 +119,12 @@ function obterSaudacaoHorario() {
   if (hora >= 5 && hora < 12) return 'Bom dia';
   if (hora >= 12 && hora < 18) return 'Boa tarde';
   return 'Boa noite';
+}
+
+function extrairEmailTexto(texto) {
+  if (!texto) return null;
+  const match = texto.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+  return match ? match[0].toLowerCase() : null;
 }
 
 function temIntencaoCompraImovel(texto) {
@@ -160,18 +166,24 @@ const filaMensagens = new Map();
 const processandoJid = new Set();
 const TEMPO_BUFFER_MS = 9000;
 
-function agendarProcessamento(sock, jid, textoNovo, temMidiaOuDoc) {
+function agendarProcessamento(sock, jid, dadosMsg) {
   if (filaMensagens.has(jid)) {
     const registro = filaMensagens.get(jid);
     clearTimeout(registro.timer);
-    if (textoNovo) registro.textos.push(textoNovo);
-    if (temMidiaOuDoc) registro.temMidiaOuDoc = true;
+    if (dadosMsg.texto) registro.textos.push(dadosMsg.texto);
+    registro.qtdImagens += dadosMsg.qtdImagens;
+    registro.qtdPdfs += dadosMsg.qtdPdfs;
+    if (dadosMsg.whatsappReal && !registro.whatsappReal) {
+      registro.whatsappReal = dadosMsg.whatsappReal;
+    }
 
     registro.timer = setTimeout(() => executarFila(sock, jid), TEMPO_BUFFER_MS);
   } else {
     const registro = {
-      textos: textoNovo ? [textoNovo] : [],
-      temMidiaOuDoc: temMidiaOuDoc,
+      textos: dadosMsg.texto ? [dadosMsg.texto] : [],
+      qtdImagens: dadosMsg.qtdImagens,
+      qtdPdfs: dadosMsg.qtdPdfs,
+      whatsappReal: dadosMsg.whatsappReal || null,
       timer: setTimeout(() => executarFila(sock, jid), TEMPO_BUFFER_MS)
     };
     filaMensagens.set(jid, registro);
@@ -192,7 +204,11 @@ async function executarFila(sock, jid) {
 
   try {
     const textoConsolidado = registro.textos.join('\n').trim();
-    await processarFluxo(sock, jid, textoConsolidado, registro.temMidiaOuDoc);
+    await processarFluxo(sock, jid, textoConsolidado, {
+      qtdImagens: registro.qtdImagens,
+      qtdPdfs: registro.qtdPdfs,
+      whatsappReal: registro.whatsappReal
+    });
   } catch (err) {
     console.error(`Erro no fluxo de ${jid}:`, err);
   } finally {
@@ -201,7 +217,7 @@ async function executarFila(sock, jid) {
 }
 
 // ============================================================================
-// 4. ENVIO ÁGIL (4 A 7 SEGUNDOS), GROQ E BOOKS EM PDF / FOTOS ORO
+// 4. ENVIO ÁGIL (4 A 7 SEGUNDOS), GROQ BLINDADO E BOOKS EM PDF / FOTOS ORO
 // ============================================================================
 function gerarDelayAgil() {
   return Math.floor(Math.random() * (7000 - 4000 + 1)) + 4000;
@@ -221,52 +237,48 @@ async function chamarGroqTexto(prompt, exigirJson = false) {
     throw new Error('GROQ_API_KEY não configurada no .env');
   }
 
-  const resModelos = await fetch('https://api.groq.com/openai/v1/models', {
-    headers: { 'Authorization': `Bearer ${process.env.GROQ_API_KEY}` }
-  });
-  const listaModelos = await resModelos.json();
-  const idsAtivos = (listaModelos.data || [])
-    .map((m) => m.id)
-    .filter((id) => !id.includes('whisper') && !id.includes('guard') && !id.includes('tts'));
-
-  const preferencias = [
-    'openai/gpt-oss-120b',
-    'qwen/qwen3-32b',
-    'meta-llama/llama-4-scout-17b-16e-instruct',
+  const modelosOrdenados = [
+    'llama-3.3-70b-versatile',
     'llama-3.1-8b-instant'
   ];
 
-  const modeloEscolhido =
-    preferencias.find((p) => idsAtivos.includes(p)) ||
-    idsAtivos[0] ||
-    'llama-3.1-8b-instant';
+  let ultimoErro = null;
 
-  const body = {
-    model: modeloEscolhido,
-    messages: [{ role: 'user', content: prompt }],
-    temperature: 0.1
-  };
+  for (const modelo of modelosOrdenados) {
+    try {
+      const body = {
+        model: modelo,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.1
+      };
 
-  if (exigirJson) {
-    body.response_format = { type: 'json_object' };
+      if (exigirJson) {
+        body.response_format = { type: 'json_object' };
+      }
+
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${process.env.GROQ_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body)
+      });
+
+      if (!res.ok) {
+        const erroTexto = await res.text();
+        throw new Error(`Erro Groq (${res.status}): ${erroTexto}`);
+      }
+
+      const data = await res.json();
+      return data.choices[0].message.content;
+    } catch (err) {
+      ultimoErro = err;
+      console.warn(`⚠️ Falha no modelo ${modelo}, tentando próximo...`, err.message);
+    }
   }
 
-  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${process.env.GROQ_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-
-  if (!res.ok) {
-    const erroTexto = await res.text();
-    throw new Error(`Erro Groq (${res.status}): ${erroTexto}`);
-  }
-
-  const data = await res.json();
-  return data.choices[0].message.content;
+  throw ultimoErro;
 }
 
 async function transcreverAudioComGroq(msg) {
@@ -320,22 +332,37 @@ async function enviarBooksPDF(sock, jid, chaveCatalogo) {
 }
 
 // ============================================================================
-// 5. EXTRAÇÃO ESTRUTURADA VIA IA (SOMENTE DADOS OBJETIVOS)
+// 5. EXTRAÇÃO ESTRUTURADA VIA IA (BLINDADA CONTRA FALHA DE JSON)
 // ============================================================================
 async function extrairDadosCliente(mensagemCliente, lead) {
-  const prompt = `
+  const fallback = {
+    quer_humano: false,
+    perguntou_preco: /valor|pre[çc]o|quanto custa|parcela/i.test(mensagemCliente),
+    nome_cliente: null,
+    empreendimento: detectarEmpreendimentoDireto(mensagemCliente),
+    quartos: null,
+    tipo_trabalho: null,
+    renda_total_somada: null,
+    composicao_renda: false,
+    filho_menor: null,
+    estado_civil: null,
+    data_nascimento: null
+  };
+
+  try {
+    const prompt = `
 Extraia apenas dados objetivos da mensagem do cliente abaixo. Não invente informações.
 Etapa atual: ${lead.etapa}
 
 Retorne APENAS um JSON válido com esta estrutura:
 {
-  "quer_humano": boolean (APENAS true se o cliente pedir explicitamente para falar com atendente, corretor ou humano),
-  "perguntou_preco": boolean (true se perguntar valor, preço, quanto custa ou parcela),
-  "nome_cliente": string ou null (APENAS se o cliente realmente disse o próprio nome próprio, caso contrário null),
+  "quer_humano": boolean,
+  "perguntou_preco": boolean,
+  "nome_cliente": string ou null,
   "empreendimento": "ilha-pura" | "oro" | "pura" | "elos" | "astra" | "veredas" | "zona-norte" | null,
   "quartos": string ou null,
   "tipo_trabalho": "formal" | "informal" | null,
-  "renda_total_somada": number ou null (some APENAS os salários/rendas informados, ignore despesas ou pensões),
+  "renda_total_somada": number ou null,
   "composicao_renda": boolean,
   "filho_menor": string ou null,
   "estado_civil": string ou null,
@@ -346,14 +373,19 @@ Mensagem do cliente:
 "${mensagemCliente}"
 `;
 
-  const resposta = await chamarGroqTexto(prompt, true);
-  return JSON.parse(resposta);
+    const resposta = await chamarGroqTexto(prompt, true);
+    const jsonLimpo = resposta.replace(/```json|```/g, '').trim();
+    return { ...fallback, ...JSON.parse(jsonLimpo) };
+  } catch (err) {
+    console.error('⚠️ Fallback ativado na extração de dados:', err.message);
+    return fallback;
+  }
 }
 
 // ============================================================================
-// 6. MÁQUINA DE ESTADOS BIFURCADA (ILHA PURA VS. DEMAIS EMPREENDIMENTOS)
+// 6. MÁQUINA DE ESTADOS BIFURCADA + VALIDAÇÃO RIGOROSA DE DOCUMENTOS
 // ============================================================================
-async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
+async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
   let { data: lead, error: erroBusca } = await supabase
     .from('leads_imobiliarios')
     .select('*')
@@ -377,6 +409,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       .from('leads_imobiliarios')
       .insert([{
         telefone: jid,
+        whatsapp_real: midiaInfo.whatsappReal || jid.split('@')[0],
         etapa: 'INICIO',
         empreendimento_interesse: empInicial
       }])
@@ -390,19 +423,78 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
     lead = novoLead;
   }
 
+  const updateBase = {
+    ultima_interacao: new Date().toISOString(),
+    followup_enviado: 0
+  };
+  if (midiaInfo.whatsappReal && !lead.whatsapp_real) {
+    updateBase.whatsapp_real = midiaInfo.whatsappReal;
+  }
+
   await supabase
     .from('leads_imobiliarios')
-    .update({ ultima_interacao: new Date().toISOString(), followup_enviado: 0 })
+    .update(updateBase)
     .eq('telefone', jid);
 
   if (lead.atendimento_humano) return;
 
-  // Recebimento de documentos na etapa final -> Transbordo para Adriana
-  if (lead.etapa === 'AGUARDANDO_DOCUMENTOS' && temMidiaOuDoc) {
+  // ==========================================================================
+  // ETAPA FINAL: CONFERÊNCIA RIGOROSA DE DOCUMENTOS (FOTOS, PDFs E E-MAIL)
+  // ==========================================================================
+  if (lead.etapa === 'AGUARDANDO_DOCUMENTOS') {
+    const emailDetectado = extrairEmailTexto(textoMensagem) || lead.email_cliente;
+    const totalImagens = (lead.docs_arquivos_qtd || 0) + midiaInfo.qtdImagens;
+    const totalPdfs = (lead.docs_pdfs_qtd || 0) + midiaInfo.qtdPdfs;
+    const totalGeralArquivos = totalImagens + totalPdfs;
+
+    const isInformal = lead.tipo_trabalho === 'informal';
+    const multiplicador = lead.composicao_renda ? 2 : 1;
+
+    const minArquivosTotal = (isInformal ? 5 : 6) * multiplicador;
+    const minPdfsObrigatorios = (isInformal ? 1 : 0) * multiplicador;
+
+    await supabase
+      .from('leads_imobiliarios')
+      .update({
+        docs_arquivos_qtd: totalImagens,
+        docs_pdfs_qtd: totalPdfs,
+        email_cliente: emailDetectado
+      })
+      .eq('telefone', jid);
+
+    const faltamItens = [];
+
+    if (isInformal && totalPdfs < minPdfsObrigatorios) {
+      if (midiaInfo.qtdImagens > 0 && midiaInfo.qtdPdfs === 0) {
+        faltamItens.push('os *12 últimos meses de extratos bancários em arquivo PDF* (não pode ser imagem/print)');
+      } else {
+        faltamItens.push('os *12 últimos meses de extratos bancários em PDF*');
+      }
+    }
+
+    if (totalGeralArquivos < minArquivosTotal) {
+      const qtdFaltante = minArquivosTotal - totalGeralArquivos;
+      faltamItens.push(`mais *${qtdFaltante} documento(s)* da lista (RG/CPF, certidão, comprovante de residência, CTPS${isInformal ? '' : ', contracheques e FGTS'})`);
+    }
+
+    if (!emailDetectado) {
+      faltamItens.push('o seu *e-mail* digitado aqui em texto');
+    }
+
+    if (faltamItens.length > 0) {
+      const avisoFaltante =
+        `Recebi o que você enviou até agora! 👍\n\n` +
+        `Para eu liberar a sua análise com a *Adriana*, ainda falta você enviar:\n` +
+        faltamItens.map((item) => `• ${item}`).join('\n');
+
+      await enviarMensagemCurta(sock, jid, avisoFaltante);
+      return;
+    }
+
     await enviarMensagemCurta(
       sock,
       jid,
-      'Documentos recebidos! A *Adriana* vai analisar tudo e entrar em contato com você em breve.'
+      'Perfeito, recebi todos os documentos e o seu e-mail! A *Adriana* vai analisar tudo e entrar em contato com você em breve.'
     );
 
     await supabase
@@ -411,11 +503,13 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       .eq('telefone', jid);
 
     if (process.env.NUMERO_ADRIANA) {
+      const telExibicao = lead.whatsapp_real || midiaInfo.whatsappReal || jid.split('@')[0];
       await sock.sendMessage(process.env.NUMERO_ADRIANA, {
         text:
-          `🔔 *Lead com Documentos Recebidos!*\n` +
+          `🔔 *Lead com Documentação Completa!*\n` +
           `Nome: ${lead.nome || 'Não informado'}\n` +
-          `WhatsApp: ${jid.split('@')[0]}\n` +
+          `WhatsApp: ${telExibicao}\n` +
+          `E-mail: ${emailDetectado}\n` +
           `Empreendimento: ${lead.empreendimento_interesse || 'Não definido'}\n` +
           `Renda Total: R$ ${lead.renda_bruta} (${lead.composicao_renda ? 'Composição' : 'Individual'})\n` +
           `Regime: ${lead.tipo_trabalho}\n` +
@@ -433,7 +527,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
     await supabase.from('leads_imobiliarios').update({ atendimento_humano: true }).eq('telefone', jid);
     if (process.env.NUMERO_ADRIANA) {
       await sock.sendMessage(process.env.NUMERO_ADRIANA, {
-        text: `⚠️ *Cliente pediu atendimento humano!*\nWhatsApp: ${jid.split('@')[0]}\nMensagem: "${textoMensagem}"`
+        text: `⚠️ *Cliente pediu atendimento humano!*\nWhatsApp: ${lead.whatsapp_real || jid.split('@')[0]}\nMensagem: "${textoMensagem}"`
       });
     }
     return;
@@ -443,19 +537,14 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
   const isIlhaPura = ['ilha-pura', 'oro', 'pura', 'elos', 'astra'].includes(empAtual);
 
   // ==========================================================================
-  // FLUXO A: CLIENTES ILHA PURA (ALTO PADRÃO - NUNCA FALA DE MCMV)
+  // FLUXO A: CLIENTES ILHA PURA (ASSISTENTE DA GERENTE + GOOGLE APPOINTMENTS)
   // ==========================================================================
   if (isIlhaPura) {
     if (lead.etapa === 'INICIO') {
       await enviarMensagemCurta(
         sock,
         jid,
-        'Olá! Tudo bem? Aqui é a Adriana Balbino, especialista no Ilha Pura.'
-      );
-      await enviarMensagemCurta(
-        sock,
-        jid,
-        'O bairro planejado está com oportunidades excelentes, tanto para morar quanto para investir. Qual é o seu objetivo principal hoje?'
+        'Olá! Sou assistente da gerente imobiliária *Adriana Balbino*, especialista no *Ilha Pura*. O bairro planejado tem excelentes opções para morar ou investir. Qual é o seu objetivo hoje?'
       );
 
       await supabase
@@ -469,7 +558,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       await enviarMensagemCurta(
         sock,
         jid,
-        'Perfeito. Para eu filtrar apenas as plantas que fazem sentido para você: você busca apartamentos de 2, 3 ou 4 quartos/suítes? Alguma preferência por vista ou metragem?'
+        'Perfeito. Para filtrar as plantas ideais: você busca 2, 3 ou 4 quartos/suítes? Alguma preferência de vista ou metragem?'
       );
 
       await supabase
@@ -483,7 +572,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       await enviarMensagemCurta(
         sock,
         jid,
-        'Perfeito. Temos unidades muito bem posicionadas nessa configuração. Segue a apresentação:'
+        'Temos ótimas unidades nessa configuração. Segue a apresentação do Pura e do Oro:'
       );
 
       const chaveBook = ['oro', 'pura', 'elos', 'astra'].includes(empAtual) ? empAtual : 'ilha-pura';
@@ -501,10 +590,18 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
     }
 
     if (lead.etapa === 'IP_INVESTIMENTO') {
+      if (dados.perguntou_preco) {
+        await enviarMensagemCurta(
+          sock,
+          jid,
+          'Os valores variam conforme metragem, andar e posição da unidade.'
+        );
+      }
+
       await enviarMensagemCurta(
         sock,
         jid,
-        'Por gentileza, qual a faixa ideal de investimento que você pretende trabalhar?'
+        'Qual faixa de investimento você pretende trabalhar?'
       );
       await supabase
         .from('leads_imobiliarios')
@@ -530,8 +627,63 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       await enviarMensagemCurta(
         sock,
         jid,
-        'Já separei duas unidades que encaixam exatamente no que você busca. Como o Ilha Pura tem um parque e áreas de lazer que vale a pena sentir pessoalmente, você prefere conhecer o decorado amanhã às 10h ou às 16h?'
+        'Separei duas unidades dentro do que você busca. Prefere conhecer o decorado no Ilha Pura amanhã às *10h* ou às *16h*?'
       );
+      await supabase
+        .from('leads_imobiliarios')
+        .update({ etapa: 'IP_CONFIRMACAO_AGENDA' })
+        .eq('telefone', jid);
+      return;
+    }
+
+    if (lead.etapa === 'IP_CONFIRMACAO_AGENDA') {
+      const linkAgenda = process.env.LINK_AGENDA_ADRIANA || 'https://calendar.google.com';
+
+      await enviarMensagemCurta(
+        sock,
+        jid,
+        `Perfeito! Para reservar o horário com a gerente *Adriana Balbino*, escolha e confirme no link abaixo:\n${linkAgenda}\n\nAssim que agendar (ou se preferir confirmar o dia e horário por aqui mesmo), me avise por aqui!`
+      );
+
+      await supabase
+        .from('leads_imobiliarios')
+        .update({
+          etapa: 'IP_AGUARDANDO_CONFIRMACAO_VISITA',
+          atendimento_humano: false
+        })
+        .eq('telefone', jid);
+
+      if (process.env.NUMERO_ADRIANA) {
+        await sock.sendMessage(process.env.NUMERO_ADRIANA, {
+          text:
+            `⏳ *Lead Ilha Pura - Link de Agenda Enviado (Aguardando Confirmação)*\n` +
+            `WhatsApp: ${lead.whatsapp_real || jid.split('@')[0]}\n` +
+            `Preferência inicial: *${textoMensagem}*\n` +
+            `Ainda não marcado como concluído — aguardando confirmação do lead/agenda.`
+        });
+      }
+      return;
+    }
+
+    if (lead.etapa === 'IP_AGUARDANDO_CONFIRMACAO_VISITA') {
+      const confirmouVisita = /confirm|agendei|agendado|marquei|fechado|combinado|10h|16h|amanh[ãa]|sim|ok|beleza/i.test(textoMensagem);
+
+      if (!confirmouVisita) {
+        const linkAgenda = process.env.LINK_AGENDA_ADRIANA || 'https://calendar.google.com';
+        await enviarMensagemCurta(
+          sock,
+          jid,
+          `Se já escolheu no link (${linkAgenda}), basta me confirmar aqui que já aviso a *Adriana*. Caso prefira outro horário, me diga qual dia e turno fica melhor para você!`
+        );
+        return;
+      }
+
+      await enviarMensagemCurta(
+        sock,
+        jid,
+        'Ótimo! Registrei sua confirmação e já avisei a *Adriana Balbino* para alinhar todos os detalhes da sua visita no *Ilha Pura*.'
+      );
+
       await supabase
         .from('leads_imobiliarios')
         .update({ etapa: 'IP_CONCLUIDO', atendimento_humano: true })
@@ -539,7 +691,10 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
 
       if (process.env.NUMERO_ADRIANA) {
         await sock.sendMessage(process.env.NUMERO_ADRIANA, {
-          text: `💎 *Lead Ilha Pura pronto para agendamento!*\nWhatsApp: ${jid.split('@')[0]}\nÚltima resposta: "${textoMensagem}"`
+          text:
+            `💎 *Lead Qualificado - Visita Ilha Pura Confirmada!*\n` +
+            `WhatsApp: ${lead.whatsapp_real || jid.split('@')[0]}\n` +
+            `Confirmação do cliente: *${textoMensagem}*`
         });
       }
       return;
@@ -618,7 +773,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
     await enviarMensagemCurta(
       sock,
       jid,
-      'Vou te fazer 5 perguntas rápidas para entender seu perfil:\n\n Trabalha de carteira assinada ou é autônomo?'
+      'Vou te fazer 5 perguntas rápidas para entender seu perfil:\n\n1- Trabalha de carteira assinada ou é autônomo?'
     );
     await supabase
       .from('leads_imobiliarios')
@@ -635,7 +790,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
     await enviarMensagemCurta(
       sock,
       jid,
-      'Qual a renda bruta? (Se for compor renda com mais alguém, pode informar a soma ou o valor de cada um)'
+      '2- Qual a renda bruta? (Se for compor renda com mais alguém, pode informar a soma ou o valor de cada um)'
     );
 
     await supabase
@@ -664,7 +819,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       dados.composicao_renda ||
       /espos|marid|noiv|companheir|mãe|mae|pai|irmã|irmao|junt|som|compor/i.test(textoMensagem);
 
-    await enviarMensagemCurta(sock, jid, 'Possui filho menor de idade?');
+    await enviarMensagemCurta(sock, jid, '3- Possui filho menor de idade?');
 
     await supabase
       .from('leads_imobiliarios')
@@ -678,7 +833,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
   }
 
   if (lead.etapa === 'PERGUNTA_4_ESTADO_CIVIL') {
-    await enviarMensagemCurta(sock, jid, 'Qual seu estado civil?');
+    await enviarMensagemCurta(sock, jid, '4- Qual seu estado civil?');
     await supabase
       .from('leads_imobiliarios')
       .update({
@@ -691,8 +846,8 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
 
   if (lead.etapa === 'PERGUNTA_5_NASCIMENTO') {
     const perguntaNasc = lead.composicao_renda
-      ? 'Qual a data de nascimento dos compradores?'
-      : 'Qual a data de nascimento do comprador?';
+      ? '5- Qual a data de nascimento dos compradores?'
+      : '5- Qual a data de nascimento do comprador?';
 
     await enviarMensagemCurta(sock, jid, perguntaNasc);
     await supabase
@@ -715,7 +870,7 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       : 'Você tem ótimo perfil para o empreendimento! Para vermos o fluxo exato de pagamento, precisamos fazer a análise de crédito sem compromisso.';
 
     const obsComposicao = lead.composicao_renda
-      ? '\n\n⚠️ *Como haverá composição de renda, envie os documentos dos dois compradores.*'
+      ? '\n\n⚠️ *Como haverá composição de renda, envie os documentos e o e-mail dos dois compradores.*'
       : '';
 
     const listaDocs = (isInformal ? DOCS_RENDA_INFORMAL : DOCS_RENDA_FORMAL) + obsComposicao;
@@ -732,18 +887,10 @@ async function processarFluxo(sock, jid, textoMensagem, temMidiaOuDoc) {
       .eq('telefone', jid);
     return;
   }
-
-  if (lead.etapa === 'AGUARDANDO_DOCUMENTOS') {
-    await enviarMensagemCurta(
-      sock,
-      jid,
-      'Pode enviar os documentos por aqui mesmo. Assim que você enviar, a *Adriana* entrará em contato para dar andamento!'
-    );
-  }
 }
 
 // ============================================================================
-// 7. MOTOR PERSISTENTE: TIMER DE 5 MIN (ILHA PURA) + FOLLOW-UP 24H
+// 7. MOTOR PERSISTENTE: TIMER DE 5 MIN (ILHA PURA) + FOLLOW-UP 24H (MÁX 2x)
 // ============================================================================
 function iniciarMotoresAgendados(sock) {
   cron.schedule('* * * * *', async () => {
@@ -792,9 +939,15 @@ function iniciarMotoresAgendados(sock) {
     for (const lead of leadsInativos) {
       const saudacao = obterSaudacaoHorario();
       const nome = lead.nome ? `, ${lead.nome}` : '';
-      const msgFollowUp = lead.etapa === 'AGUARDANDO_DOCUMENTOS'
-        ? `${saudacao}${nome}! Conseguiu separar os documentos para a análise de crédito? Assim que enviar por aqui, a Adriana já dá seguimento para você.`
-        : `${saudacao}${nome}! Tudo bem? Ainda tem interesse em conhecer as condições do empreendimento?`;
+
+      let msgFollowUp;
+      if (lead.etapa === 'AGUARDANDO_DOCUMENTOS') {
+        const isInformal = lead.tipo_trabalho === 'informal';
+        const avisoPdf = isInformal ? ' (lembrando que os extratos bancários precisam estar em PDF, sem ser print)' : '';
+        msgFollowUp = `${saudacao}${nome}! Vi aqui que ainda faltam alguns documentos ou o seu e-mail para concluirmos a análise de crédito${avisoPdf}. Consegue me enviar o restante por aqui?`;
+      } else {
+        msgFollowUp = `${saudacao}${nome}! Tudo bem? Ainda tem interesse em conhecer as condições do empreendimento?`;
+      }
 
       await enviarMensagemCurta(sock, lead.telefone, msgFollowUp);
 
@@ -838,7 +991,7 @@ async function iniciarBot() {
       const deveReconectar = statusCode !== DisconnectReason.loggedOut;
       if (deveReconectar) iniciarBot();
     } else if (connection === 'open') {
-      console.log('✅ Agente Imobiliário Adriana Balbino (Fluxo Ágil e Refinado) conectado!');
+      console.log('✅ Agente Imobiliário Adriana Balbino (Fluxo Validado) conectado!');
       iniciarMotoresAgendados(sock);
     }
   });
@@ -854,7 +1007,7 @@ async function iniciarBot() {
       if (!msg.message) continue;
 
       const jid = msg.key.remoteJid;
-      if (jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+      if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast')) continue;
       if (CONTATOS_IGNORADOS.includes(jid)) continue;
 
       if (msg.key.fromMe) {
@@ -877,19 +1030,28 @@ async function iniciarBot() {
         msg.message.extendedTextMessage?.text ||
         msg.message.imageMessage?.caption ||
         msg.message.documentMessage?.caption ||
+        msg.message.documentWithCaptionMessage?.message?.documentMessage?.caption ||
         '';
 
       if (msg.message.audioMessage) {
         texto = await transcreverAudioComGroq(msg);
       }
 
-      const temMidiaOuDoc = Boolean(
-        msg.message.imageMessage ||
-        msg.message.documentMessage ||
-        msg.message.documentWithCaptionMessage
-      );
+      const docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage?.message?.documentMessage;
+      const isPdf = Boolean(docMsg && (docMsg.mimetype === 'application/pdf' || (docMsg.fileName && docMsg.fileName.toLowerCase().endsWith('.pdf'))));
+      const isImagemOuOutroDoc = Boolean(msg.message.imageMessage || (docMsg && !isPdf));
 
-      agendarProcessamento(sock, jid, texto, temMidiaOuDoc);
+      const altJid = msg.key.remoteJidAlt || msg.key.participantPn || '';
+      const whatsappReal = altJid.includes('@s.whatsapp.net')
+        ? altJid.split('@')[0]
+        : (jid.includes('@s.whatsapp.net') ? jid.split('@')[0] : null);
+
+      agendarProcessamento(sock, jid, {
+        texto,
+        qtdImagens: isImagemOuOutroDoc ? 1 : 0,
+        qtdPdfs: isPdf ? 1 : 0,
+        whatsappReal
+      });
     }
   });
 }
