@@ -1,4 +1,5 @@
-﻿require('dotenv').config();
+﻿
+require('dotenv').config();
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -19,26 +20,11 @@ const cron = require('node-cron');
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 
 // ============================================================================
-// 1. CATÁLOGO EXCLUSIVO DE BOOKS EM PDF (COM EXCEÇÃO DAS FOTOS DO ORO)
+// 1. CATÁLOGO EXCLUSIVO DE BOOKS EM PDF + ÁUDIO DE ABORDAGEM PARK VEREDAS
 // ============================================================================
-const FOTOS_ORO = [
-  { tipo: 'image', caminho: './midias/ilha-pura/oro1.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro2.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro3.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro4.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro5.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro6.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro7.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro8.jpg' },
-  { tipo: 'image', caminho: './midias/ilha-pura/oro9.jpg' }
-];
+const AUDIO_ABORDAGEM_VEREDAS = './midias/veredas/abordagem-veredas.ogg';
 
 const CATALOGO_BOOKS = {
-  oro: {
-    nome: 'Oro (Ilha Pura - Barra Olímpica)',
-    isIlhaPura: true,
-    arquivos: FOTOS_ORO
-  },
   elos: {
     nome: 'Elos (Ilha Pura - Barra Olímpica)',
     isIlhaPura: true,
@@ -60,12 +46,18 @@ const CATALOGO_BOOKS = {
       { tipo: 'document', caminho: './midias/ilha-pura/Astra.pdf', nomeArquivo: 'Apresentacao_Astra_Ilha_Pura.pdf' }
     ]
   },
-  'ilha-pura': {
-    nome: 'Ilha Pura (Pura e Oro)',
+  oro: {
+    nome: 'Oro (Ilha Pura - Barra Olímpica)',
     isIlhaPura: true,
     arquivos: [
-      { tipo: 'document', caminho: './midias/ilha-pura/pura.pdf', nomeArquivo: 'Apresentacao_Pura_Ilha_Pura.pdf' },
-      ...FOTOS_ORO
+      { tipo: 'document', caminho: './midias/ilha-pura/pura.pdf', nomeArquivo: 'Apresentacao_Pura_Ilha_Pura.pdf' }
+    ]
+  },
+  'ilha-pura': {
+    nome: 'Ilha Pura (Barra Olímpica)',
+    isIlhaPura: true,
+    arquivos: [
+      { tipo: 'document', caminho: './midias/ilha-pura/pura.pdf', nomeArquivo: 'Apresentacao_Pura_Ilha_Pura.pdf' }
     ]
   },
   veredas: {
@@ -138,13 +130,7 @@ function temIntencaoCompraImovel(texto) {
     'gostaria de saber',
     'ilha pura',
     'park veredas',
-    'veredas',
-    'nova olaria',
-    'empreendimento',
-    'apartamento',
-    'lancamento',
-    'financiar',
-    'minha casa'
+    'veredas'
   ];
   return gatilhos.some((g) => limpo.includes(g));
 }
@@ -217,7 +203,7 @@ async function executarFila(sock, jid) {
 }
 
 // ============================================================================
-// 4. ENVIO ÁGIL (4 A 7 SEGUNDOS), GROQ BLINDADO E BOOKS EM PDF / FOTOS ORO
+// 4. ENVIO ÁGIL (4 A 7 SEGUNDOS), ÁUDIO PTT, GROQ BLINDADO E BOOKS EM PDF
 // ============================================================================
 function gerarDelayAgil() {
   return Math.floor(Math.random() * (7000 - 4000 + 1)) + 4000;
@@ -230,6 +216,36 @@ async function enviarMensagemCurta(sock, jid, texto) {
   await delay(gerarDelayAgil());
   await sock.sendPresenceUpdate('paused', jid);
   await sock.sendMessage(jid, { text: texto });
+}
+
+async function enviarAudioPTT(sock, jid, caminhoArquivo) {
+  const caminhoAbsoluto = path.resolve(caminhoArquivo);
+  if (!fs.existsSync(caminhoAbsoluto)) {
+    console.warn(`⚠️ Áudio não encontrado em: ${caminhoAbsoluto}`);
+    return false;
+  }
+
+  const ext = path.extname(caminhoAbsoluto).toLowerCase();
+  const mimetypeMap = {
+    '.ogg': 'audio/ogg; codecs=opus',
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+    '.wav': 'audio/wav'
+  };
+
+  await sock.presenceSubscribe(jid);
+  await delay(600);
+  await sock.sendPresenceUpdate('recording', jid);
+  await delay(gerarDelayAgil());
+  await sock.sendPresenceUpdate('paused', jid);
+
+  const bufferAudio = fs.readFileSync(caminhoAbsoluto);
+  await sock.sendMessage(jid, {
+    audio: bufferAudio,
+    mimetype: mimetypeMap[ext] || 'audio/ogg; codecs=opus',
+    ptt: true
+  });
+  return true;
 }
 
 async function chamarGroqTexto(prompt, exigirJson = false) {
@@ -318,15 +334,11 @@ async function enviarBooksPDF(sock, jid, chaveCatalogo) {
     }
 
     const buffer = fs.readFileSync(caminhoAbsoluto);
-    if (arquivo.tipo === 'image') {
-      await sock.sendMessage(jid, { image: buffer });
-    } else {
-      await sock.sendMessage(jid, {
-        document: buffer,
-        mimetype: 'application/pdf',
-        fileName: arquivo.nomeArquivo
-      });
-    }
+    await sock.sendMessage(jid, {
+      document: buffer,
+      mimetype: 'application/pdf',
+      fileName: arquivo.nomeArquivo
+    });
     await delay(1200);
   }
 }
@@ -534,12 +546,17 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
   }
 
   const empAtual = detectarEmpreendimentoDireto(textoMensagem) || dados.empreendimento || lead.empreendimento_interesse;
-  const isIlhaPura = ['ilha-pura', 'oro', 'pura', 'elos', 'astra'].includes(empAtual);
+  const jaEstaNoFluxoIP = Boolean(lead.etapa && lead.etapa.startsWith('IP_'));
+  const isIlhaPura = jaEstaNoFluxoIP || ['ilha-pura', 'oro', 'pura', 'elos', 'astra'].includes(empAtual);
 
   // ==========================================================================
   // FLUXO A: CLIENTES ILHA PURA (ASSISTENTE DA GERENTE + GOOGLE APPOINTMENTS)
   // ==========================================================================
   if (isIlhaPura) {
+    const empParaSalvar = ['ilha-pura', 'oro', 'pura', 'elos', 'astra'].includes(empAtual)
+      ? empAtual
+      : (lead.empreendimento_interesse || 'ilha-pura');
+
     if (lead.etapa === 'INICIO') {
       await enviarMensagemCurta(
         sock,
@@ -549,7 +566,7 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
 
       await supabase
         .from('leads_imobiliarios')
-        .update({ etapa: 'IP_QUARTOS', empreendimento_interesse: empAtual })
+        .update({ etapa: 'IP_QUARTOS', empreendimento_interesse: empParaSalvar })
         .eq('telefone', jid);
       return;
     }
@@ -563,7 +580,7 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
 
       await supabase
         .from('leads_imobiliarios')
-        .update({ etapa: 'IP_APRESENTACAO', empreendimento_interesse: empAtual })
+        .update({ etapa: 'IP_APRESENTACAO', empreendimento_interesse: empParaSalvar })
         .eq('telefone', jid);
       return;
     }
@@ -572,17 +589,24 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
       await enviarMensagemCurta(
         sock,
         jid,
-        'Temos ótimas unidades nessa configuração. Segue a apresentação do Pura e do Oro:'
+        'Temos ótimas unidades nessa configuração. Segue a apresentação do Ilha Pura:'
       );
 
-      const chaveBook = ['oro', 'pura', 'elos', 'astra'].includes(empAtual) ? empAtual : 'ilha-pura';
+      const chaveBook = ['oro', 'pura', 'elos', 'astra'].includes(empParaSalvar) ? empParaSalvar : 'ilha-pura';
       await enviarBooksPDF(sock, jid, chaveBook);
+
+      await enviarMensagemCurta(
+        sock,
+        jid,
+        'Qual faixa de investimento você pretende trabalhar?'
+      );
 
       await supabase
         .from('leads_imobiliarios')
         .update({
-          etapa: 'IP_INVESTIMENTO',
+          etapa: 'IP_PAGAMENTO',
           quartos_interesse: dados.quartos || textoMensagem,
+          empreendimento_interesse: empParaSalvar,
           ultima_interacao: new Date().toISOString()
         })
         .eq('telefone', jid);
@@ -605,7 +629,7 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
       );
       await supabase
         .from('leads_imobiliarios')
-        .update({ etapa: 'IP_PAGAMENTO' })
+        .update({ etapa: 'IP_PAGAMENTO', empreendimento_interesse: empParaSalvar })
         .eq('telefone', jid);
       return;
     }
@@ -618,37 +642,25 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
       );
       await supabase
         .from('leads_imobiliarios')
-        .update({ etapa: 'IP_VISITA' })
+        .update({ etapa: 'IP_VISITA', empreendimento_interesse: empParaSalvar })
         .eq('telefone', jid);
       return;
     }
 
     if (lead.etapa === 'IP_VISITA') {
-      await enviarMensagemCurta(
-        sock,
-        jid,
-        'Separei duas unidades dentro do que você busca. Prefere conhecer o decorado no Ilha Pura amanhã às *10h* ou às *16h*?'
-      );
-      await supabase
-        .from('leads_imobiliarios')
-        .update({ etapa: 'IP_CONFIRMACAO_AGENDA' })
-        .eq('telefone', jid);
-      return;
-    }
-
-    if (lead.etapa === 'IP_CONFIRMACAO_AGENDA') {
       const linkAgenda = process.env.LINK_AGENDA_ADRIANA || 'https://calendar.google.com';
 
       await enviarMensagemCurta(
         sock,
         jid,
-        `Perfeito! Para reservar o horário com a gerente *Adriana Balbino*, escolha e confirme no link abaixo:\n${linkAgenda}\n\nAssim que agendar (ou se preferir confirmar o dia e horário por aqui mesmo), me avise por aqui!`
+        `Separei duas unidades dentro do que você busca! Para conhecer o decorado no *Ilha Pura* com a gerente *Adriana Balbino*, você pode escolher o melhor dia e horário direto na agenda dela:\n${linkAgenda}\n\nSe preferir agendar por aqui mesmo (ex: amanhã às *10h* ou às *16h*), me avise qual horário fica melhor para você!`
       );
 
       await supabase
         .from('leads_imobiliarios')
         .update({
           etapa: 'IP_AGUARDANDO_CONFIRMACAO_VISITA',
+          empreendimento_interesse: empParaSalvar,
           atendimento_humano: false
         })
         .eq('telefone', jid);
@@ -656,17 +668,17 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
       if (process.env.NUMERO_ADRIANA) {
         await sock.sendMessage(process.env.NUMERO_ADRIANA, {
           text:
-            `⏳ *Lead Ilha Pura - Link de Agenda Enviado (Aguardando Confirmação)*\n` +
+            `⏳ *Lead Ilha Pura - Link de Agenda Enviado*\n` +
             `WhatsApp: ${lead.whatsapp_real || jid.split('@')[0]}\n` +
-            `Preferência inicial: *${textoMensagem}*\n` +
-            `Ainda não marcado como concluído — aguardando confirmação do lead/agenda.`
+            `Pagamento/Perfil: *${textoMensagem}*\n` +
+            `Aguardando cliente escolher horário na agenda.`
         });
       }
       return;
     }
 
     if (lead.etapa === 'IP_AGUARDANDO_CONFIRMACAO_VISITA') {
-      const confirmouVisita = /confirm|agendei|agendado|marquei|fechado|combinado|10h|16h|amanh[ãa]|sim|ok|beleza/i.test(textoMensagem);
+      const confirmouVisita = /confirm|agendei|agendado|marquei|fechado|combinado|10h|16h|amanh[ãa]|sim|ok|beleza|segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado|domingo|\d{1,2}h/i.test(textoMensagem);
 
       if (!confirmouVisita) {
         const linkAgenda = process.env.LINK_AGENDA_ADRIANA || 'https://calendar.google.com';
@@ -713,6 +725,24 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
   }
 
   if (lead.etapa === 'INICIO') {
+    // Exceção Park Veredas: 1ª abordagem via áudio da Adriana, depois segue fluxo comum
+    if (empAtual === 'veredas') {
+      const enviouAudio = await enviarAudioPTT(sock, jid, AUDIO_ABORDAGEM_VEREDAS);
+      if (!enviouAudio) {
+        const saudacao = obterSaudacaoHorario();
+        await enviarMensagemCurta(sock, jid, `${saudacao}! Tudo bem? Aqui é da equipe da Adriana Balbino, vi seu interesse no Park Veredas!`);
+      }
+
+      await supabase
+        .from('leads_imobiliarios')
+        .update({
+          etapa: 'PEDIR_QUARTOS',
+          empreendimento_interesse: 'veredas'
+        })
+        .eq('telefone', jid);
+      return;
+    }
+
     const saudacao = obterSaudacaoHorario();
     await enviarMensagemCurta(sock, jid, `${saudacao}! Qual é o seu nome, por favor?`);
 
@@ -727,10 +757,28 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
   }
 
   if (lead.etapa === 'PEDIR_QUARTOS') {
-    const nomeValido = dados.nome_cliente && dados.nome_cliente.length <= 25 ? dados.nome_cliente : null;
+    const isVeredas = (empAtual || lead.empreendimento_interesse) === 'veredas';
+
+    if (isVeredas) {
+      await enviarMensagemCurta(sock, jid, 'Você busca com 1 ou 2 quartos, ou mais?');
+
+      await supabase
+        .from('leads_imobiliarios')
+        .update({
+          etapa: 'ENVIAR_BOOK',
+          empreendimento_interesse: 'veredas'
+        })
+        .eq('telefone', jid);
+      return;
+    }
+
+    const nomeValido = dados.nome_cliente && dados.nome_cliente.length <= 25
+      ? dados.nome_cliente
+      : null;
+
     const msgSaudacaoNome = nomeValido
       ? `Vou seguir com seu atendimento, ${nomeValido}.`
-      : 'Perfeito, vou seguir com seu atendimento.';
+      : 'Vou seguir com seu atendimento.';
 
     await enviarMensagemCurta(sock, jid, msgSaudacaoNome);
     await enviarMensagemCurta(sock, jid, 'Você busca com 1 ou 2 quartos, ou mais?');
@@ -740,7 +788,7 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
       .update({
         nome: nomeValido,
         etapa: 'ENVIAR_BOOK',
-        empreendimento_interesse: empAtual
+        empreendimento_interesse: empAtual || lead.empreendimento_interesse
       })
       .eq('telefone', jid);
     return;
@@ -748,8 +796,9 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
 
   if (lead.etapa === 'ENVIAR_BOOK') {
     await enviarMensagemCurta(sock, jid, 'Segue a apresentação.');
-    if (empAtual) {
-      await enviarBooksPDF(sock, jid, empAtual);
+    const empBook = empAtual || lead.empreendimento_interesse;
+    if (empBook) {
+      await enviarBooksPDF(sock, jid, empBook);
     }
 
     await enviarMensagemCurta(
@@ -763,7 +812,7 @@ async function processarFluxo(sock, jid, textoMensagem, midiaInfo) {
       .update({
         quartos_interesse: dados.quartos || textoMensagem,
         etapa: 'PERGUNTA_1_TRABALHO',
-        empreendimento_interesse: empAtual
+        empreendimento_interesse: empBook
       })
       .eq('telefone', jid);
     return;
